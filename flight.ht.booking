@@ -1,0 +1,171 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: flightht-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: flightht
+      POSTGRES_USER: flightht
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-change-this-password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - flightht_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flightht -d flightht"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build: ./backend
+    container_name: flightht-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: ${SPRING_DATASOURCE_URL:-jdbc:postgresql://postgres:5432/flightht}
+      SPRING_DATASOURCE_USERNAME: ${SPRING_DATASOURCE_USERNAME:-flightht}
+      SPRING_DATASOURCE_PASSWORD: ${SPRING_DATASOURCE_PASSWORD:-change-this-password}
+      DUFFEL_ACCESS_TOKEN: ${DUFFEL_ACCESS_TOKEN:-}
+      EXPEDIA_API_KEY: ${EXPEDIA_API_KEY:-}
+      EXPEDIA_API_SECRET: ${EXPEDIA_API_SECRET:-}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-}
+      PAYMENT_API_KEY: ${PAYMENT_API_KEY:-}
+      PAYMENT_API_SECRET: ${PAYMENT_API_SECRET:-}
+    ports:
+      - "8080:8080"
+
+  frontend:
+    build: ./frontend
+    container_name: flightht-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "5173:80"
+
+volumes:
+  flightht_data:
+
+# Flight.ht Bookings
+
+React + Vite frontend, Java 21 / Spring Boot backend, and PostgreSQL starter.
+
+## What GitHub will host
+
+The included GitHub Actions workflow publishes the **frontend only** to GitHub Pages. GitHub Pages cannot run Java/Spring Boot or PostgreSQL. The backend must run on a separate Java/Docker hosting service; the database must be a hosted PostgreSQL service.
+
+### Publish the frontend with GitHub Pages
+
+1. Create a GitHub repository and upload the contents of this project to its `main` branch (the `.github` folder must be included).
+2. In the repository, open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**.
+3. Open **Settings → Secrets and variables → Actions → Variables → New repository variable**.
+4. Create `VITE_API_URL` with the public HTTPS base URL of the backend service, without a trailing slash. This is a public URL, not a secret. The frontend uses it to call `/api/...` on the backend.
+5. Push to `main`, or run **Actions → Deploy Flight.ht Bookings frontend to GitHub Pages → Run workflow**.
+
+For a project site, Vite automatically builds with the repository path. The workflow is in `.github/workflows/deploy-pages.yml`.
+
+## Where the actual API keys go
+
+**Do not put supplier or payment API keys in GitHub Pages, React code, `VITE_` variables, or committed files.** They belong in the private **Environment Variables** section of the separate backend hosting service after you create the backend service there.
+
+Set these private backend variables on that service:
+
+- `DUFFEL_ACCESS_TOKEN`
+- `EXPEDIA_API_KEY`
+- `EXPEDIA_API_SECRET`
+- `PAYMENT_PROVIDER`
+- `PAYMENT_API_KEY`
+- `PAYMENT_API_SECRET`
+- `SPRING_DATASOURCE_URL`
+- `SPRING_DATASOURCE_USERNAME`
+- `SPRING_DATASOURCE_PASSWORD`
+- `APP_CORS_ORIGIN` — the exact GitHub Pages origin, e.g. `https://YOUR-USERNAME.github.io` (no repository path)
+
+`.env.example` is a reference list only. It contains placeholders, not real credentials. Do not commit a real `.env` file. The frontend's `VITE_API_URL` is the only API-related value intended to be public; it is the backend's base URL, not an API secret.
+
+## Backend build workflow
+
+`.github/workflows/backend-build.yml` compiles the Java backend on GitHub Actions and uploads the JAR as a workflow artifact. This validates the build; **it does not run or host the backend**. The backend Dockerfile is at `backend/Dockerfile` for a separate Docker-capable host.
+
+## Current functionality — not launch-ready
+
+The existing `/api/flights/search` and `/api/hotels/search` endpoints are still placeholders. They do not make live Duffel or Expedia requests. Real supplier booking/order creation, ticketing, hotel reservations, Hubtel payment initiation and callback verification, customer authentication, and protected admin authorization are not implemented. The admin summary route is not protected and must not be exposed publicly.
+
+Do not take customer payments or represent bookings as confirmed until those integrations and security controls have been implemented and tested end to end.
+
+## Stack
+
+- Frontend: React 19 + Vite 6
+- Backend: Java 21 + Spring Boot 3
+- Database: PostgreSQL
+- GitHub Actions: frontend Pages deployment and backend build validation
+
+
+## Paystack integration added (initial backend implementation)
+
+The backend now has these Paystack endpoints:
+
+- `POST /api/payments/paystack/initialize` with JSON `{"bookingId": 123}`. It looks up the booking's server-stored `amountMinor`, currency and customer email, then calls Paystack's transaction initialization endpoint. It returns an `authorizationUrl` for the customer to open.
+- `GET /api/payments/paystack/verify/{reference}`. It asks Paystack to verify the transaction and only marks the booking `PAID` when Paystack reports success and the reference, amount and currency match the stored booking.
+
+Set these private variables on the backend hosting service:
+
+- `PAYSTACK_SECRET_KEY` — use a `sk_test_...` key for testing; use a live secret only after launch checks.
+- `PAYSTACK_CALLBACK_URL` — optional HTTPS URL in the frontend that handles the return from Paystack.
+
+**Important limitations before live customer use:** the current project does not yet create bookings or set a trusted price on them. `amountMinor` and `currency` must be populated by trusted server-side booking/pricing logic before the initialize endpoint can work. Do not accept the amount from the browser. The existing public admin route and missing customer authentication/authorization also need to be secured. Add a verified Paystack webhook, idempotency handling, and end-to-end tests before production. This is a backend integration step, not a completed checkout experience.
+
+For a GHS payment, store `currency` as `GHS` and `amountMinor` in pesewas (for example, GHS 125.50 is `12550`). Paystack expects the amount in the currency's subunit.
+
+## Booking request endpoint
+
+The backend now accepts booking requests at `POST /api/bookings`. The frontend sends the customer's name, email, optional phone number, and the selected flight or hotel search details. The API validates the request and stores it in PostgreSQL with status `REQUESTED` and payment status `UNPAID`.
+
+Example request:
+
+```json
+{
+  "type": "FLIGHT",
+  "customerEmail": "traveller@example.com",
+  "customerName": "Example Traveller",
+  "phone": "+233000000000",
+  "summary": "Flight request: Accra (ACC) to London (LHR); departure 2027-01-20; one way; 1 traveller; Economy."
+}
+```
+
+A successful response includes the new booking ID. Saving a request does **not** confirm a flight ticket or hotel reservation. Supplier availability, supplier-side booking confirmation, customer accounts, and server-side price calculation still need to be connected. Paystack initialization correctly refuses to start until trusted server-side booking pricing has been added.
+
+
+# Flight.ht Bookings — backend environment template
+# Put these values in the BACKEND HOST'S private Environment Variables settings.
+# Do not commit real credentials to GitHub. GitHub Pages cannot run this backend.
+
+# Hosted PostgreSQL (JDBC URL)
+SPRING_DATASOURCE_URL=jdbc:postgresql://YOUR_DB_HOST:5432/YOUR_DB_NAME?sslmode=require
+SPRING_DATASOURCE_USERNAME=YOUR_DB_USERNAME
+SPRING_DATASOURCE_PASSWORD=YOUR_DB_PASSWORD
+
+# Supplier API credentials — backend only
+DUFFEL_ACCESS_TOKEN=YOUR_DUFFEL_ACCESS_TOKEN
+EXPEDIA_API_KEY=YOUR_EXPEDIA_API_KEY
+EXPEDIA_API_SECRET=YOUR_EXPEDIA_API_SECRET
+
+# Paystack — backend only
+PAYSTACK_SECRET_KEY=sk_test_REPLACE_WITH_YOUR_TEST_SECRET
+PAYSTACK_CALLBACK_URL=https://YOUR-FRONTEND-DOMAIN/payment-return
+
+# Allowed public frontend origin for backend CORS
+APP_CORS_ORIGIN=https://YOUR-GITHUB-USERNAME.github.io
+
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+target/
+.idea/
+.vscode/
+.DS_Store
